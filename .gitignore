@@ -1,0 +1,38 @@
+# ═══════════════════════════════════════════════
+# X-FORTRESS .gitignore
+# Powered by XsiKOM DIGITAL PROJECTS
+# ═══════════════════════════════════════════════
+
+# SICHERHEIT - NIEMALS in Git!
+.env
+*.pem
+*.key
+*.cert
+secrets/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+
+# Virtual Environment
+.venv/
+venv/
+env/
+
+# Logs
+logs/*.log
+logs/*.enc
+
+# IDE
+.vscode/settings.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# Streamlit
+.streamlit/secrets.toml
