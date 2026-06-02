@@ -1,0 +1,22 @@
+version: '3.8'
+
+services:
+  x-fortress:
+    build: .
+    container_name: xfortress-ultimate
+    image: xsikom/x-fortress:latest
+    ports:
+      - "8501:8501"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - XFORTRESS_SYSTEM=X-FORTRESS
+      - XFORTRESS_POWERED_BY=XsiKOM DIGITAL PROJECTS
+      - XFORTRESS_VERSION=1.0.0
+    volumes:
+      - ./fortress_config.json:/app/fortress_config.json
+      - ./logs:/app/logs
+    restart: unless-stopped
+    labels:
+      - "com.xsikom.project=X-FORTRESS"
+      - "com.xsikom.version=1.0.0"
+      - "com.xsikom.powered-by=XsiKOM DIGITAL PROJECTS"
