@@ -379,4 +379,370 @@ class NeuralFirewall:
 
         detail_str = " | ".join(details) if details else "Keine Bedrohung erkannt"
 
-        return 
+        return self._make_assessment(
+            max_threat, best_attack, confidence,
+            detail_str, event.source_ip, action,
+            start, patterns, anomaly_sc, risk_sc
+        )
+
+    # ══════════════════════════════════════════════
+    # ERKENNUNGSMETHODEN
+    # ══════════════════════════════════════════════
+
+    def _check_rate_limits(
+        self, event: NetworkEvent
+    ) -> Optional[Tuple]:
+        """CHECK 2: Rate-Limiting (DDoS / Brute-Force)"""
+        now = time.time()
+        ip  = event.source_ip
+        self.request_windows[ip].append(now)
+
+        # Req/Sekunde
+        per_sec = sum(
+            1 for t in self.request_windows[ip]
+            if now - t < 1.0
+        )
+        if per_sec > self.rate_limits["req_per_second"]:
+            return (
+                ThreatLevel.HIGH, AttackType.DDOS,
+                min(per_sec / self.rate_limits["req_per_second"], 1.0),
+                f"DDoS erkannt: {per_sec} req/s"
+            )
+
+        # Req/Minute
+        per_min = sum(
+            1 for t in self.request_windows[ip]
+            if now - t < 60.0
+        )
+        if per_min > self.rate_limits["req_per_minute"]:
+            return (
+                ThreatLevel.HIGH, AttackType.DDOS,
+                0.85,
+                f"Rate-Limit: {per_min} req/min"
+            )
+
+        return None
+
+    def _check_port_scan(
+        self, event: NetworkEvent
+    ) -> Optional[Tuple]:
+        """CHECK 3: Port-Scan-Erkennung"""
+        ip  = event.source_ip
+        now = time.time()
+
+        self.port_access[ip].append({
+            "port": event.port,
+            "time": now,
+        })
+
+        recent_ports = [
+            e["port"] for e in self.port_access[ip]
+            if now - e["time"] < 60.0
+        ]
+        unique_ports = len(set(recent_ports))
+
+        if unique_ports > self.rate_limits["unique_ports_per_m"]:
+            return (
+                ThreatLevel.HIGH, AttackType.PORT_SCAN,
+                min(unique_ports / 50.0, 1.0),
+                f"Port-Scan: {unique_ports} Ports/min"
+            )
+        return None
+
+    def _pattern_analysis(
+        self, event: NetworkEvent
+    ) -> Optional[Tuple]:
+        """CHECK 4: Pattern-Matching gegen bekannte Angriffssignaturen"""
+        if not event.payload and not event.path:
+            return None
+
+        target      = (event.payload + " " + event.path).lower()
+        best_threat = ThreatLevel.SAFE
+        best_attack = AttackType.NONE
+        best_conf   = 0.0
+        matched     = []
+        all_details = []
+
+        for attack_type, patterns in self.attack_patterns.items():
+            hits = 0
+            for p in patterns:
+                try:
+                    if re.search(p, target, re.IGNORECASE | re.DOTALL):
+                        hits += 1
+                        matched.append(f"{attack_type.value}:{p[:25]}")
+                except re.error:
+                    continue
+
+            if hits == 0:
+                continue
+
+            # Konfidenz berechnen
+            conf = min(0.3 + (hits / len(patterns)) * 0.7, 1.0)
+
+            # Threat-Level bestimmen
+            if hits >= 4:
+                tl = ThreatLevel.CRITICAL
+            elif hits >= 3:
+                tl = ThreatLevel.HIGH
+            elif hits >= 2:
+                tl = ThreatLevel.MEDIUM
+            else:
+                tl = ThreatLevel.LOW
+
+            if tl.value > best_threat.value:
+                best_threat = tl
+                best_attack = attack_type
+                best_conf   = conf
+                all_details.append(
+                    f"{attack_type.value}: {hits} Muster"
+                )
+
+        if best_threat != ThreatLevel.SAFE:
+            return (
+                best_threat, best_attack, best_conf,
+                " | ".join(all_details), matched
+            )
+        return None
+
+    def _anomaly_detection(
+        self, event: NetworkEvent
+    ) -> Optional[Tuple]:
+        """CHECK 5: Statistische Anomalie-Erkennung"""
+        ip   = event.source_ip
+        size = event.size_bytes or len(event.payload)
+
+        self.baseline[f"{ip}_size"].append(float(size))
+        sizes = self.baseline[f"{ip}_size"]
+
+        if len(sizes) < 10:
+            return None
+
+        mean  = statistics.mean(sizes)
+        stdev = statistics.stdev(sizes) if len(sizes) > 1 else 1.0
+
+        if stdev == 0:
+            return None
+
+        z = abs(size - mean) / stdev
+
+        if z <= self.anomaly_threshold:
+            return None
+
+        if z > 6:
+            tl = ThreatLevel.CRITICAL
+        elif z > 4:
+            tl = ThreatLevel.HIGH
+        else:
+            tl = ThreatLevel.MEDIUM
+
+        conf = min(z / 10.0, 1.0)
+
+        return (
+            tl, conf,
+            f"Anomalie: Z={z:.2f}, Größe={size}B vs Ø{mean:.0f}B",
+            z
+        )
+
+    def _behavior_analysis(
+        self, event: NetworkEvent
+    ) -> Optional[Tuple]:
+        """CHECK 6: Verhaltensanalyse über Zeit"""
+        ip      = event.source_ip
+        history = list(self.ip_history[ip])
+
+        if len(history) < 5:
+            return None
+
+        recent = history[-50:]
+        bad    = [
+            e for e in recent
+            if e["threat"] not in ("SAFE", "LOW")
+        ]
+        ratio  = len(bad) / len(recent)
+
+        if ratio > 0.6:
+            return (
+                ThreatLevel.CRITICAL,
+                AttackType.UNKNOWN,
+                ratio,
+                f"Anhaltende Angriffe: {ratio*100:.0f}% verdächtig"
+            )
+        elif ratio > 0.3:
+            return (
+                ThreatLevel.HIGH,
+                AttackType.UNKNOWN,
+                ratio,
+                f"Verdächtig: {ratio*100:.0f}% Anomalien"
+            )
+        return None
+
+    def _payload_analysis(
+        self, event: NetworkEvent
+    ) -> Optional[Tuple]:
+        """CHECK 7: Tiefenanalyse des Payloads"""
+        payload = event.payload
+        if not payload or len(payload) < 10:
+            return None
+
+        # Entropie
+        freq    = defaultdict(int)
+        for c in payload:
+            freq[c] += 1
+        n       = len(payload)
+        entropy = -sum(
+            (cnt / n) * math.log2(cnt / n)
+            for cnt in freq.values()
+        )
+
+        # Nicht-druckbare Zeichen
+        non_print = sum(1 for c in payload if not c.isprintable())
+        np_ratio  = non_print / n
+
+        # Sehr langer Payload (Buffer Overflow)
+        if n > 100_000:
+            return (
+                ThreatLevel.HIGH,
+                AttackType.BUFFER_OVERFLOW,
+                0.75,
+                f"Riesiger Payload: {n:,} Bytes"
+            )
+
+        # Hohe Entropie + nicht-druckbare Zeichen = Shellcode?
+        if entropy > 4.8 and np_ratio > 0.25:
+            return (
+                ThreatLevel.HIGH,
+                AttackType.BUFFER_OVERFLOW,
+                0.70,
+                f"Verdächtiger Payload: Entropie={entropy:.2f}, "
+                f"Non-Print={np_ratio*100:.0f}%"
+            )
+
+        # Überprüfe auf bekannte Ransomware-Muster
+        ransomware_hints = [
+            "encrypt", "ransom", "bitcoin", "pay",
+            "decrypt", ".locked", ".crypt", "readme.txt"
+        ]
+        hits = sum(
+            1 for h in ransomware_hints
+            if h in payload.lower()
+        )
+        if hits >= 3:
+            return (
+                ThreatLevel.CRITICAL,
+                AttackType.RANSOMWARE,
+                min(hits / len(ransomware_hints) + 0.3, 1.0),
+                f"Ransomware-Muster: {hits} Treffer"
+            )
+
+        return None
+
+    # ══════════════════════════════════════════════
+    # HILFSMETHODEN
+    # ══════════════════════════════════════════════
+
+    def _update_reputation(self, ip: str, threat: ThreatLevel):
+        """Aktualisiert die IP-Reputation"""
+        delta = {
+            ThreatLevel.SAFE:            +0.01,
+            ThreatLevel.LOW:             -0.02,
+            ThreatLevel.MEDIUM:          -0.10,
+            ThreatLevel.HIGH:            -0.25,
+            ThreatLevel.CRITICAL:        -0.40,
+            ThreatLevel.FORTRESS_BREACH: -0.50,
+        }
+        score = self.ip_reputation.get(ip, 0.5)
+        score = max(0.0, min(1.0, score + delta.get(threat, 0)))
+        self.ip_reputation[ip] = score
+
+        if score <= 0.1:
+            self.blocked_ips.add(ip)
+
+    def _determine_action(
+        self, threat: ThreatLevel, ip: str
+    ) -> str:
+        """Bestimmt die empfohlene Aktion"""
+        actions = {
+            ThreatLevel.SAFE: "✅ ERLAUBEN",
+            ThreatLevel.LOW:
+                "📋 LOGGEN - Normale Überwachung",
+            ThreatLevel.MEDIUM:
+                "⚠️  WARNEN - Erhöhte Überwachung",
+            ThreatLevel.HIGH:
+                "🚫 BLOCKIEREN - IP temporär sperren (1h)",
+            ThreatLevel.CRITICAL:
+                "🔴 SOFORT BLOCKIEREN - Alarm auslösen",
+            ThreatLevel.FORTRESS_BREACH:
+                "🚨 FORTRESS LOCKDOWN - Alle Systeme isolieren",
+        }
+        return actions.get(threat, "❓ UNBEKANNT")
+
+    def _make_assessment(
+        self,
+        threat:   ThreatLevel,
+        attack:   AttackType,
+        conf:     float,
+        details:  str,
+        ip:       str,
+        action:   str,
+        start:    float,
+        patterns: List[str],
+        anomaly:  float,
+        risk:     float,
+    ) -> ThreatAssessment:
+        """Erstellt ein ThreatAssessment-Objekt"""
+        ms = (time.perf_counter() - start) * 1000
+
+        # Durchschnitts-Reaktionszeit
+        n   = self.stats["total_events"]
+        avg = self.stats["avg_response_ms"]
+        self.stats["avg_response_ms"] = (
+            (avg * (n - 1) + ms) / n if n > 0 else ms
+        )
+
+        return ThreatAssessment(
+            threat_level       = threat,
+            attack_type        = attack,
+            confidence         = conf,
+            details            = details,
+            source_ip          = ip,
+            recommended_action = action,
+            response_time_ms   = ms,
+            patterns_matched   = patterns,
+            anomaly_score      = anomaly,
+            risk_score         = risk,
+        )
+
+    # ══════════════════════════════════════════════
+    # PUBLIC API
+    # ══════════════════════════════════════════════
+
+    def block_ip(self, ip: str):
+        """Blockiert eine IP manuell"""
+        self.blocked_ips.add(ip)
+        self.ip_reputation[ip] = 0.0
+
+    def unblock_ip(self, ip: str):
+        """Entsperrt eine IP"""
+        self.blocked_ips.discard(ip)
+        self.ip_reputation[ip] = 0.3
+
+    def whitelist_ip(self, ip: str):
+        """Whitelistet eine IP"""
+        self.whitelisted_ips.add(ip)
+        self.blocked_ips.discard(ip)
+        self.ip_reputation[ip] = 1.0
+
+    def get_firewall_status(self) -> Dict:
+        """Gibt den aktuellen Firewall-Status zurück"""
+        return {
+            "🧠 System":          f"{self.SYSTEM_NAME} Neural Firewall",
+            "⚡ Powered by":      self.POWERED_BY,
+            "📊 Events":          self.events_processed,
+            "🎯 Bedrohungen":     self.threats_detected,
+            "🚫 Blockierte IPs":  len(self.blocked_ips),
+            "✅ Whitelisted IPs": len(self.whitelisted_ips),
+            "🌐 Überwachte IPs":  len(self.ip_reputation),
+            "⏱️  Ø Reaktion":     f"{self.stats['avg_response_ms']:.3f}ms",
+            "🔍 Muster-Kategorien": len(self.attack_patterns),
+            "📡 Status":          "🟢 AKTIV",
+        }
